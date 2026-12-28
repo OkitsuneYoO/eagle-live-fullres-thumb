@@ -12,8 +12,6 @@
 - **只处理静态图片**：支持 `jpg / jpeg / png / webp / bmp / tiff / tif`。
 - **不影响 GIF 和视频**：GIF 和视频不参与替换。
 - **不修改原图**：不持久化改写资源库缩略图数据。
-![Uploading ScreenShot_2026-12-28_164113_267.png…]()
-
 
 ## 安装
 
