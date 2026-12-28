@@ -1,0 +1,232 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <style>
+        body { font-family: sans-serif; padding: 20px; background: #2b2b2b; color: #e0e0e0; }
+        button { display: block; width: 100%; padding: 14px; margin: 10px 0; font-size: 15px; cursor: pointer; border: none; border-radius: 8px; font-weight: 600; }
+        #enableBtn { background: #2ecc71; color: #fff; }
+        #disableBtn { background: #e74c3c; color: #fff; }
+        button:disabled { opacity: 0.45; cursor: not-allowed; }
+        #status { margin-top: 14px; color: #bbb; font-size: 13px; min-height: 20px; text-align: center; line-height: 1.5; }
+    </style>
+</head>
+<body>
+    <h3 style="margin-top:0; text-align:center;">实时高清缩略图 v2</h3>
+    <button id="enableBtn">✅ 开启（主窗口滚动时实时高清）</button>
+    <button id="disableBtn">⏹ 关闭（恢复原生缩略图）</button>
+    <div id="status">就绪。开启后回到 Eagle 主窗口滚动浏览。</div>
+
+    <script>
+        const enableBtn = document.getElementById('enableBtn');
+        const disableBtn = document.getElementById('disableBtn');
+        const statusEl = document.getElementById('status');
+        const INJECT_URL = 'http://127.0.0.1:41595/api/script/inject';
+
+        function setStatus(text) { statusEl.textContent = text; }
+
+        function toFileUrl(p) {
+            let norm = String(p).replace(/\\/g, '/');
+            let encoded = encodeURI(norm).replace(/#/g, '%23').replace(/\?/g, '%3F');
+            if (encoded.startsWith('/')) return 'file://' + encoded;
+            return 'file:///' + encoded;
+        }
+
+        async function inject(code) {
+            let res;
+            try {
+                res = await fetch(INJECT_URL, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ script: code })
+                });
+            } catch (err) {
+                throw new Error('无法连接本地 API（41595）。请检查 Eagle 偏好设置 → 开发者 → 本地 API 是否已打开。原始错误：' + err.message);
+            }
+            if (!res.ok) throw new Error(`本地 API 返回 HTTP ${res.status}`);
+            const data = await res.json().catch(() => null);
+            if (!data || data.status !== 'success') {
+                throw new Error('注入被拒绝：' + (data && data.message ? data.message : '接口返回非 success'));
+            }
+        }
+
+        async function buildFileMapInPlugin() {
+            const exts = ['jpg', 'jpeg', 'png', 'webp', 'bmp', 'tiff', 'tif'];
+            const items = await eagle.item.getAll();
+            const map = {};
+            for (const it of items) {
+                if (!it || !it.id || !it.filePath) continue;
+                if (!exts.includes((it.ext || '').toLowerCase())) continue; // 排除 gif/视频
+                map[it.id] = toFileUrl(it.filePath);
+            }
+            return map;
+        }
+
+        function buildEnableScript(fileMap) {
+            return `
+            (function() {
+                if (window.__EAGLE_LIVE_FULLRES__) return;
+                window.__EAGLE_LIVE_FULLRES__ = true;
+
+                const FILE_MAP = ${JSON.stringify(fileMap)};
+                const THUMB_SELECTOR = 'div.thumbnail';
+                const upgraded = new WeakMap();
+                let observer = null;
+
+                function findItemId(el) {
+                    // 1. 自身或祖先的 data-item-id / data-id
+                    const holders = [el, el.closest('[data-item-id]'), el.closest('[data-id]')];
+                    for (const h of holders) {
+                        if (!h) continue;
+                        if (h.dataset && h.dataset.itemId) return h.dataset.itemId;
+                        if (h.dataset && h.dataset.id) return h.dataset.id;
+                        if (h.getAttribute && h.getAttribute('data-item-id')) return h.getAttribute('data-item-id');
+                        if (h.getAttribute && h.getAttribute('data-id')) return h.getAttribute('data-id');
+                    }
+                    // 2. 内部 img 的 src 里如果带 id=xxx
+                    const img = el.querySelector('img');
+                    if (img && img.src) {
+                        const m = img.src.match(/[?&]id=([^&]+)/);
+                        if (m && FILE_MAP[m[1]]) return m[1];
+                        // 3. 或者 src 里包含已知 itemId
+                        for (const id in FILE_MAP) {
+                            if (img.src.includes(id)) return id;
+                        }
+                    }
+                    // 4. 内部元素任意属性/HTML里包含已知 itemId
+                    const html = el.outerHTML || '';
+                    for (const id in FILE_MAP) {
+                        if (html.includes(id)) return id;
+                    }
+                    return null;
+                }
+
+                function upgrade(thumbEl) {
+                    if (upgraded.has(thumbEl)) return;
+                    const itemId = findItemId(thumbEl);
+                    if (!itemId || !FILE_MAP[itemId]) return;
+                    const fileUrl = FILE_MAP[itemId];
+                    const state = { itemId, type: '', orig: null, overlay: null, el: null };
+
+                    const img = thumbEl.querySelector('img');
+                    if (img) {
+                        state.type = 'img';
+                        state.el = img;
+                        state.orig = img.src;
+                        if (img.srcset) img.srcset = '';
+                        img.src = fileUrl;
+                        upgraded.set(thumbEl, state);
+                        return;
+                    }
+
+                    const canvas = thumbEl.querySelector('canvas');
+                    if (canvas) {
+                        state.type = 'canvas';
+                        state.el = canvas;
+                        const overlay = document.createElement('img');
+                        overlay.src = fileUrl;
+                        overlay.style.cssText = 'position:absolute;inset:0;width:100%;height:100%;object-fit:cover;z-index:2;pointer-events:none;';
+                        if (getComputedStyle(thumbEl).position === 'static') thumbEl.style.position = 'relative';
+                        thumbEl.appendChild(overlay);
+                        state.overlay = overlay;
+                        upgraded.set(thumbEl, state);
+                        return;
+                    }
+
+                    // 回退：直接改背景图
+                    state.type = 'bg';
+                    state.el = thumbEl;
+                    state.orig = thumbEl.style.backgroundImage;
+                    thumbEl.style.backgroundImage = 'url("' + fileUrl + '")';
+                    thumbEl.style.backgroundSize = 'cover';
+                    thumbEl.style.backgroundPosition = 'center';
+                    upgraded.set(thumbEl, state);
+                }
+
+                function downgrade(thumbEl) {
+                    const state = upgraded.get(thumbEl);
+                    if (!state) return;
+                    if (state.type === 'img' && state.el) {
+                        state.el.src = state.orig;
+                    } else if (state.type === 'canvas' && state.overlay) {
+                        state.overlay.remove();
+                    } else if (state.type === 'bg' && state.el) {
+                        state.el.style.backgroundImage = state.orig || '';
+                    }
+                    upgraded.delete(thumbEl);
+                }
+
+                function observeAll() {
+                    document.querySelectorAll(THUMB_SELECTOR).forEach(el => {
+                        if (!el.dataset.liveObserved) {
+                            observer.observe(el);
+                            el.dataset.liveObserved = 'true';
+                        }
+                    });
+                }
+
+                observer = new IntersectionObserver(entries => {
+                    entries.forEach(entry => {
+                        if (entry.isIntersecting) upgrade(entry.target);
+                        else downgrade(entry.target);
+                    });
+                }, { rootMargin: '200px', threshold: 0.01 });
+
+                observeAll();
+                new MutationObserver(observeAll).observe(document.body, { childList: true, subtree: true });
+
+                window.__EAGLE_LIVE_FULLRES_CLEANUP__ = function() {
+                    if (observer) { observer.disconnect(); observer = null; }
+                    document.querySelectorAll(THUMB_SELECTOR).forEach(el => {
+                        downgrade(el);
+                        delete el.dataset.liveObserved;
+                    });
+                    window.__EAGLE_LIVE_FULLRES__ = false;
+                };
+
+                console.log('实时高清缩略图 v2 已启动，映射数量:', Object.keys(FILE_MAP).length);
+            })();
+            `;
+        }
+
+        const DISABLE_SCRIPT = `
+        (function() {
+            if (window.__EAGLE_LIVE_FULLRES_CLEANUP__) {
+                window.__EAGLE_LIVE_FULLRES_CLEANUP__();
+            }
+        })();
+        `;
+
+        enableBtn.addEventListener('click', async () => {
+            enableBtn.disabled = true;
+            setStatus('正在读取资源库条目并注入主窗口…');
+            try {
+                const fileMap = await buildFileMapInPlugin();
+                if (Object.keys(fileMap).length === 0) {
+                    setStatus('❌ 当前资源库里没有找到带 filePath 的静态图片。');
+                    return;
+                }
+                await inject(buildEnableScript(fileMap));
+                setStatus(`✅ 已开启（映射 ${Object.keys(fileMap).length} 张静态图片）。回到主窗口滚动查看。`);
+            } catch (err) {
+                setStatus('❌ ' + err.message);
+            } finally {
+                enableBtn.disabled = false;
+            }
+        });
+
+        disableBtn.addEventListener('click', async () => {
+            disableBtn.disabled = true;
+            setStatus('正在关闭并恢复…');
+            try {
+                await inject(DISABLE_SCRIPT);
+                setStatus('⏹ 已关闭。如果个别缩略图仍停在高清状态，刷新 Eagle 主窗口（Ctrl+R / Cmd+R）。');
+            } catch (err) {
+                setStatus('❌ ' + err.message);
+            } finally {
+                disableBtn.disabled = false;
+            }
+        });
+    </script>
+</body>
+</html>
