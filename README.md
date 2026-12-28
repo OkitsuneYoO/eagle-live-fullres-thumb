@@ -16,11 +16,6 @@
 ## 安装
 
 1. 下载本仓库 ZIP，或直接克隆：
-
-```bash
-git clone https://github.com/OkitsuneYoO/eagle-live-fullres-thumb.git
-```
-
 2. 打开 Eagle → 插件面板 → 开发者选项 → 导入本地项目。
 3. 选择包含 `manifest.json` 的文件夹。
 4. 打开插件“实时高清缩略图”，点击“开启”。
